@@ -1,63 +1,77 @@
+import { writeFile } from "node:fs/promises";
+
 const user = "Haselnussbomber";
-const repos = [
-  "HaselDebug",
-  "HaselTweaks",
-  "LeveHelper",
-];
+const repos = ["HaselDebug", "HaselTweaks", "LeveHelper"];
 
-const clearText = (str: string) => {
-  return str
-    .replace(/\p{Extended_Pictographic}/gu, "") // remove emojis
-    .replace(/\*\*(.*)\*\*/g, "$1") // extract markdown bold text
-    .replace(/\[([^\)]+)\]\([^\)]+\)/g, "$1") // extract markdown link label
+const clearText = (str: string) =>
+  str
+    .replace(/\p{Extended_Pictographic}/gu, "")
+    .replace(/\*\*(.*)\*\*/g, "$1")
+    .replace(/\[([^\)]+)\]\([^\)]+\)/g, "$1")
     .split(/\r?\n/g)
-    .map(line => line.replace(/^#+\s+/g, ""))
+    .map((line) => line.replace(/^#+\s+/g, ""))
     .join("\n");
-};
 
-const output = await Promise.all(repos.map(async (repo) => {
-  const res = await fetch(`https://api.github.com/repos/${user}/${repo}/releases/latest`);
-  const latest = await res.json();
-  let out = {
-    Changelog: clearText(latest.body),
-    DownloadCount: latest.assets[0].download_count,
-    LastUpdate: new Date(latest.published_at).valueOf() / 1000,
-    DownloadLinkInstall: latest.assets[0].browser_download_url,
-    DownloadLinkUpdate: latest.assets[0].browser_download_url,
-  };
-
-  let manifest = {
-    Author: user,
-    Name: repo,
-    InternalName: repo,
-    RepoUrl: `https://github.com/${user}/${repo}`,
-    ApplicableVersion: "any",
-    DalamudApiLevel: 6,
-  };
-  const manifestAsset = latest.assets.find(asset => asset.name == "manifest.json");
-  if (manifestAsset) {
-    const manifestRes = await fetch(manifestAsset.browser_download_url);
-    if (manifestRes.ok) {
-      manifest = await manifestRes.json();
-    }
+async function fetchManifest(url: string, label: string) {
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch ${label} (${res.status} ${res.statusText}) from ${url}`);
   }
+  return res.json();
+}
 
-  out = Object.assign(manifest, out);
+const output = await Promise.all(
+  repos.map(async (repo) => {
+    const releaseRes = await fetch(
+      `https://api.github.com/repos/${user}/${repo}/releases/latest`,
+    );
+    if (!releaseRes.ok) {
+      throw new Error(`Failed to fetch latest release for ${repo} (${releaseRes.status})`);
+    }
+    const latest = await releaseRes.json();
 
-  const prereleaseRes = await fetch(`https://api.github.com/repos/${user}/${repo}/releases/tags/prerelease`);
-  if (prereleaseRes.ok) {
-    const prerelease = await prereleaseRes.json();
-    const prereleaseManifestAsset = prerelease.assets.find(asset => asset.name == "manifest.json");
-    if (prereleaseManifestAsset) {
-      const prereleaseManifestRes = await fetch(prereleaseManifestAsset.browser_download_url);
-      const prereleaseManifest = await prereleaseManifestRes.json();
+    const manifestAsset = latest.assets?.find(
+      (asset: { name: string }) => asset.name === "manifest.json",
+    );
+    if (!manifestAsset) {
+      throw new Error(`Missing manifest.json asset in latest release for ${repo}`);
+    }
+    const manifest = await fetchManifest(
+      manifestAsset.browser_download_url,
+      `${repo} release manifest`,
+    );
+
+    const out: Record<string, unknown> = {
+      ...manifest,
+      Changelog: clearText(latest.body ?? ""),
+      DownloadCount: latest.assets[0].download_count,
+      LastUpdate: new Date(latest.published_at).valueOf() / 1000,
+      DownloadLinkInstall: latest.assets[0].browser_download_url,
+      DownloadLinkUpdate: latest.assets[0].browser_download_url,
+    };
+
+    const prereleaseRes = await fetch(
+      `https://api.github.com/repos/${user}/${repo}/releases/tags/prerelease`,
+    );
+    if (prereleaseRes.ok) {
+      const prerelease = await prereleaseRes.json();
+      const prereleaseManifestAsset = prerelease.assets?.find(
+        (asset: { name: string }) => asset.name === "manifest.json",
+      );
+      if (!prereleaseManifestAsset) {
+        throw new Error(`Missing manifest.json asset in prerelease for ${repo}`);
+      }
+      const prereleaseManifest = await fetchManifest(
+        prereleaseManifestAsset.browser_download_url,
+        `${repo} prerelease manifest`,
+      );
 
       out.DownloadLinkTesting = prerelease.assets[0].browser_download_url;
       out.TestingAssemblyVersion = prereleaseManifest.AssemblyVersion;
     }
-  }
 
-  return out;
-}));
+    return out;
+  }),
+);
 
-await Deno.writeTextFile("repo.json", JSON.stringify(output, null, 2));
+await writeFile("repo.json", JSON.stringify(output, null, 2) + "\n", "utf8");
